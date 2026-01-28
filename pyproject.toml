@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=45", "wheel", "cmake>=3.18", "ninja", "pybind11>=2.10"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "light-moe"
+version = "0.1.0"
+description = "High-Performance Pipeline Parallel MoE Inference Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Henglong", email = "henglong@local"}
+]
+dependencies = [
+    "torch>=2.0",
+    "numpy",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-benchmark",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["light_moe*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"
