@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=45", "wheel", "cmake>=3.18", "ninja", "pybind11>=2.10"]
+requires = ["setuptools>=45", "wheel", "torch>=2.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
-    {name = "Henglong", email = "henglong@local"}
+    {name = "Henglong", email = "henglong@example.com"}
 ]
 dependencies = [
     "torch>=2.0",

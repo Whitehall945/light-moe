@@ -25,19 +25,4 @@ std::tuple<torch::Tensor, torch::Tensor> fused_gate_topk(
     int top_k
 );
 
-/**
- * Fused Gate + TopK CUDA kernel launcher
- */
-void fused_gate_topk_cuda(
-    const half* hidden_states,      // [num_tokens, hidden_dim]
-    const half* gate_weight,        // [num_experts, hidden_dim]
-    float* topk_weights,            // [num_tokens, top_k]
-    int32_t* topk_indices,          // [num_tokens, top_k]
-    int num_tokens,
-    int hidden_dim,
-    int num_experts,
-    int top_k,
-    cudaStream_t stream
-);
-
 } // namespace light_moe

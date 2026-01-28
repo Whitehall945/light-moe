@@ -40,29 +40,4 @@ torch::Tensor unpermute_tokens(
     int num_tokens
 );
 
-// CUDA kernel launchers
-void permute_tokens_cuda(
-    const half* hidden_states,
-    const int32_t* expert_indices,
-    half* permuted_states,
-    int32_t* sorted_indices,
-    int32_t* expert_offsets,
-    int num_tokens,
-    int hidden_dim,
-    int num_experts,
-    int top_k,
-    cudaStream_t stream
-);
-
-void unpermute_tokens_cuda(
-    const half* permuted_states,
-    const int32_t* sorted_indices,
-    const float* topk_weights,
-    half* output,
-    int num_tokens,
-    int hidden_dim,
-    int top_k,
-    cudaStream_t stream
-);
-
 } // namespace light_moe

@@ -15,6 +15,8 @@
 #include "permute.h"
 #include "common.h"
 
+#include <ATen/cuda/CUDAContext.h>
+
 namespace cg = cooperative_groups;
 
 namespace light_moe {
