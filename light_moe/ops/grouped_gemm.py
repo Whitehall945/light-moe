@@ -150,3 +150,56 @@ def grouped_gemm_swiglu(
         return _C.grouped_gemm_swiglu(input, gate_weights, up_weights, down_weights, expert_offsets)
     else:
         return grouped_gemm_swiglu_torch(input, gate_weights, up_weights, down_weights, expert_offsets)
+
+
+def pack_gate_up_weights(
+    gate_weights: torch.Tensor,
+    up_weights: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Pack gate and up weights into a single tensor for optimized GEMM.
+    
+    Industry-standard approach used by vLLM, Megatron-LM, TensorRT-LLM.
+    Enables X to be read ONLY ONCE for the combined Gate+Up projection.
+    
+    Args:
+        gate_weights: [num_experts, intermediate_dim, hidden_dim]
+        up_weights: [num_experts, intermediate_dim, hidden_dim]
+        
+    Returns:
+        gate_up_weights: [num_experts, 2*intermediate_dim, hidden_dim]
+    """
+    return torch.cat([gate_weights, up_weights], dim=1).contiguous()
+
+
+def grouped_gemm_swiglu_packed(
+    input: torch.Tensor,
+    gate_up_weights: torch.Tensor,
+    down_weights: torch.Tensor,
+    expert_offsets: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Optimized Grouped GEMM + SwiGLU with PACKED gate+up weights (RECOMMENDED).
+    
+    Industry-standard approach: X is read ONLY ONCE for Gate+Up projection.
+    Use pack_gate_up_weights() to create the packed weights tensor.
+    
+    Args:
+        input: [total_tokens, hidden_dim], dtype=float16
+        gate_up_weights: [num_experts, 2*intermediate_dim, hidden_dim], dtype=float16
+        down_weights: [num_experts, hidden_dim, intermediate_dim], dtype=float16
+        expert_offsets: [num_experts + 1], dtype=int32
+        
+    Returns:
+        output: [total_tokens, hidden_dim], dtype=float16
+    """
+    if _HAS_CUDA and input.is_cuda:
+        return _C.grouped_gemm_swiglu_packed(input, gate_up_weights, down_weights, expert_offsets)
+    else:
+        # Fallback: unpack and use torch implementation
+        num_experts = gate_up_weights.size(0)
+        intermediate_dim = gate_up_weights.size(1) // 2
+        gate_weights = gate_up_weights[:, :intermediate_dim, :]
+        up_weights = gate_up_weights[:, intermediate_dim:, :]
+        return grouped_gemm_swiglu_torch(input, gate_weights, up_weights, down_weights, expert_offsets)
+

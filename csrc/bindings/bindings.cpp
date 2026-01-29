@@ -112,4 +112,29 @@ PYBIND11_MODULE(_C, m) {
           Returns:
               output: [total_tokens, hidden_dim], dtype=float16
           )doc");
+    
+    // Grouped GEMM with SwiGLU - PACKED weights (RECOMMENDED)
+    m.def("grouped_gemm_swiglu_packed", &light_moe::grouped_gemm_swiglu_packed,
+          py::arg("input"),
+          py::arg("gate_up_weights"),
+          py::arg("down_weights"),
+          py::arg("expert_offsets"),
+          R"doc(
+          Optimized Grouped GEMM + SwiGLU with PACKED gate+up weights.
+          
+          Industry-standard approach: X is read ONLY ONCE for Gate+Up projection.
+          Used by vLLM, Megatron-LM, TensorRT-LLM.
+          
+          Pack weights with: gate_up_weights = torch.cat([gate, up], dim=1)
+          
+          Args:
+              input: [total_tokens, hidden_dim], dtype=float16
+              gate_up_weights: [num_experts, 2*intermediate_dim, hidden_dim], dtype=float16
+              down_weights: [num_experts, hidden_dim, intermediate_dim], dtype=float16
+              expert_offsets: [num_experts + 1], dtype=int32
+              
+          Returns:
+              output: [total_tokens, hidden_dim], dtype=float16
+          )doc");
 }
+

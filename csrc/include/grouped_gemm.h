@@ -46,4 +46,26 @@ torch::Tensor grouped_gemm_swiglu(
     const torch::Tensor& expert_offsets
 );
 
+/**
+ * Grouped GEMM + SwiGLU with PACKED gate+up weights (RECOMMENDED)
+ * 
+ * Industry-standard approach: Pack Wgate and Wup into a single tensor
+ * for true X-read-once GEMM. Used by vLLM, Megatron-LM, TensorRT-LLM.
+ * 
+ * Pack weights with: gate_up_weights = torch.cat([gate_weights, up_weights], dim=1)
+ * 
+ * @param input [total_tokens, hidden_dim] - Permuted input tokens
+ * @param gate_up_weights [num_experts, 2*intermediate_dim, hidden_dim] - PACKED!
+ * @param down_weights [num_experts, hidden_dim, intermediate_dim]
+ * @param expert_offsets [num_experts + 1] - Token offsets per expert
+ * @return output [total_tokens, hidden_dim]
+ */
+torch::Tensor grouped_gemm_swiglu_packed(
+    const torch::Tensor& input,
+    const torch::Tensor& gate_up_weights,
+    const torch::Tensor& down_weights,
+    const torch::Tensor& expert_offsets
+);
+
 } // namespace light_moe
+
