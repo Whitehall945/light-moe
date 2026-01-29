@@ -110,7 +110,7 @@ def main():
     print("Scaling with batch size:")
     print("=" * 60)
     
-    for num_tokens in [128, 256, 512, 1024, 2048, 4096]:
+    for num_tokens in [128, 256, 512, 1024, 2048, 4096, 8192, 16384]:
         results = run_benchmark(
             num_tokens=num_tokens,
             hidden_dim=args.hidden_dim,

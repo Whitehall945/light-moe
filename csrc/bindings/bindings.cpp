@@ -7,6 +7,7 @@
 
 #include "fused_gate_topk.h"
 #include "permute.h"
+#include "grouped_gemm.h"
 
 namespace py = pybind11;
 
@@ -70,5 +71,45 @@ PYBIND11_MODULE(_C, m) {
               
           Returns:
               output: [num_tokens, hidden_dim], dtype=float16
+          )doc");
+    
+    // Grouped GEMM
+    m.def("grouped_gemm", &light_moe::grouped_gemm,
+          py::arg("input"),
+          py::arg("weights"),
+          py::arg("expert_offsets"),
+          R"doc(
+          Grouped GEMM for Expert FFN computation.
+          
+          Args:
+              input: [total_tokens, in_features], dtype=float16
+              weights: [num_experts, out_features, in_features], dtype=float16
+              expert_offsets: [num_experts + 1], dtype=int32
+              
+          Returns:
+              output: [total_tokens, out_features], dtype=float16
+          )doc");
+    
+    // Grouped GEMM with SwiGLU
+    m.def("grouped_gemm_swiglu", &light_moe::grouped_gemm_swiglu,
+          py::arg("input"),
+          py::arg("gate_weights"),
+          py::arg("up_weights"),
+          py::arg("down_weights"),
+          py::arg("expert_offsets"),
+          R"doc(
+          Fused Grouped GEMM with SwiGLU activation for Expert FFN.
+          
+          Computes: output = SwiGLU(input @ gate, input @ up) @ down
+          
+          Args:
+              input: [total_tokens, hidden_dim], dtype=float16
+              gate_weights: [num_experts, intermediate_dim, hidden_dim], dtype=float16
+              up_weights: [num_experts, intermediate_dim, hidden_dim], dtype=float16
+              down_weights: [num_experts, hidden_dim, intermediate_dim], dtype=float16
+              expert_offsets: [num_experts + 1], dtype=int32
+              
+          Returns:
+              output: [total_tokens, hidden_dim], dtype=float16
           )doc");
 }

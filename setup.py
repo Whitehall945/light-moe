@@ -43,6 +43,7 @@ def get_cutlass_include():
 sources = [
     "csrc/kernels/fused_gate_topk.cu",
     "csrc/kernels/permute.cu",
+    "csrc/kernels/grouped_gemm.cu",
     "csrc/bindings/bindings.cpp",
 ]
 
