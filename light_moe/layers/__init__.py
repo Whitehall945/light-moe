@@ -1,5 +1,3 @@
-"""Light-MoE Layers"""
+from .moe_layer import LightMoELayer, MoELayerReference
 
-from .moe_layer import MoELayer
-
-__all__ = ["MoELayer"]
+__all__ = ['LightMoELayer', 'MoELayerReference']

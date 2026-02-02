@@ -165,21 +165,25 @@ void permute_tokens_cuda(
     CUDA_CHECK(cudaMemcpyAsync(temp_offsets, expert_offsets, 
                                 num_experts * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     
-    // Simple CPU-side prefix sum (for small num_experts)
-    // In production, use CUB's DeviceScan
-    std::vector<int32_t> h_counts(num_experts);
-    CUDA_CHECK(cudaMemcpyAsync(h_counts.data(), expert_offsets, 
-                                num_experts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Use CUB's DeviceScan for fully async prefix sum (no CPU sync!)
+    // Determine temporary storage requirements
+    void* d_temp_storage = nullptr;
+    size_t temp_storage_bytes = 0;
+    cub::DeviceScan::ExclusiveSum(
+        d_temp_storage, temp_storage_bytes,
+        expert_offsets, expert_offsets, num_experts + 1, stream
+    );
     
-    std::vector<int32_t> h_offsets(num_experts + 1);
-    h_offsets[0] = 0;
-    for (int i = 0; i < num_experts; i++) {
-        h_offsets[i + 1] = h_offsets[i] + h_counts[i];
-    }
+    // Allocate temporary storage
+    CUDA_CHECK(cudaMallocAsync(&d_temp_storage, temp_storage_bytes, stream));
     
-    CUDA_CHECK(cudaMemcpyAsync(expert_offsets, h_offsets.data(), 
-                                (num_experts + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    // Run exclusive prefix sum (in-place on expert_offsets)
+    cub::DeviceScan::ExclusiveSum(
+        d_temp_storage, temp_storage_bytes,
+        expert_offsets, expert_offsets, num_experts + 1, stream
+    );
+    
+    CUDA_CHECK(cudaFreeAsync(d_temp_storage, stream));
     
     // Reset to starting offsets for atomic increment
     CUDA_CHECK(cudaMemcpyAsync(temp_offsets, expert_offsets, 
