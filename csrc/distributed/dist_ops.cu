@@ -51,8 +51,13 @@ namespace distributed {
 
 DistContext::DistContext(int rank, int world_size)
     : rank_(rank), world_size_(world_size), initialized_(false) {
+    // Create high-priority non-blocking stream for communication
+    // This is crucial for Phase 2 overlap: comm stream should not block on default stream
+    int leastPriority, greatestPriority;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority));
+    
     cudaStream_t stream;
-    CUDA_CHECK(cudaStreamCreate(&stream));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatestPriority));
     stream_ = static_cast<void*>(stream);
 }
 
@@ -355,6 +360,8 @@ torch::Tensor moe_all_to_all(
         stream
     );
 
+    // TODO(Phase 2): Remove this sync for async operation.
+    // Return cudaEvent_t that downstream kernels can wait on instead.
     CUDA_CHECK(cudaStreamSynchronize(stream));
     return recv_tokens;
 }
