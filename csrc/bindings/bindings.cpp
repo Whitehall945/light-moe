@@ -8,6 +8,7 @@
 #include "fused_gate_topk.h"
 #include "permute.h"
 #include "grouped_gemm.h"
+#include "dist_ops.h"
 
 namespace py = pybind11;
 
@@ -135,6 +136,70 @@ PYBIND11_MODULE(_C, m) {
               
           Returns:
               output: [total_tokens, hidden_dim], dtype=float16
+          )doc");
+    
+    // ========================================
+    // Distributed Operations
+    // ========================================
+    
+
+    // DistContext class for self-managed NCCL communicator
+    py::class_<light_moe::distributed::DistContext>(m, "DistContext")
+        .def(py::init<int, int>(),
+             py::arg("rank"),
+             py::arg("world_size"),
+             "Create distributed context for Expert Parallelism")
+        .def("init", &light_moe::distributed::DistContext::init,
+             py::arg("unique_id_bytes"),
+             "Initialize NCCL communicator with broadcasted unique ID")
+        .def("get_rank", &light_moe::distributed::DistContext::getRank)
+        .def("get_world_size", &light_moe::distributed::DistContext::getWorldSize)
+        .def("is_initialized", &light_moe::distributed::DistContext::isInitialized);
+    
+    // Static method to generate NCCL unique ID
+    m.def("get_nccl_unique_id", &light_moe::distributed::get_nccl_unique_id,
+          R"doc(
+          Generate NCCL unique ID for communicator initialization.
+          Only rank 0 should call this, then broadcast to all ranks.
+          
+          Returns:
+              bytes: NCCL unique ID as byte vector
+          )doc");
+    
+    // MoE AlltoAll with self-managed NCCL
+    m.def("moe_all_to_all", &light_moe::distributed::moe_all_to_all,
+          py::arg("tokens"),
+          py::arg("expert_ids"),
+          py::arg("ctx"),
+          R"doc(
+          MoE Token AlltoAll using custom NCCL communicator.
+          
+          Routes tokens to their assigned expert's GPU for Expert Parallelism.
+          
+          Args:
+              tokens: [num_tokens, hidden_dim], dtype=float16
+              expert_ids: [num_tokens], dtype=int64 (expert assignment)
+              ctx: DistContext with initialized NCCL communicator
+              
+          Returns:
+              recv_tokens: [recv_count, hidden_dim], dtype=float16
+          )doc");
+    
+    // Get counts for forward/backward pass
+    m.def("get_all_to_all_counts", &light_moe::distributed::get_all_to_all_counts,
+          py::arg("expert_ids"),
+          py::arg("ctx"),
+          R"doc(
+          Get send/recv token counts for AlltoAll operation.
+          
+          Useful for tracking how many tokens each GPU sends/receives.
+          
+          Args:
+              expert_ids: [num_tokens], dtype=int64
+              ctx: DistContext with initialized NCCL communicator
+              
+          Returns:
+              Tuple of (send_counts, recv_counts), each [world_size], dtype=int32
           )doc");
 }
 

@@ -44,13 +44,34 @@ sources = [
     "csrc/kernels/fused_gate_topk.cu",
     "csrc/kernels/permute.cu",
     "csrc/kernels/grouped_gemm.cu",
+    "csrc/distributed/dist_ops.cu",
     "csrc/bindings/bindings.cpp",
 ]
 
-# Include directories - use system CUDA
+# Get NCCL paths from PyTorch's nvidia-nccl package
+def get_nccl_paths():
+    """Get NCCL include and library paths from PyTorch's nvidia-nccl."""
+    try:
+        import nvidia.nccl
+        # nvidia.nccl is a namespace package, use __path__ instead of __file__
+        nccl_path = list(nvidia.nccl.__path__)[0]
+        include_path = os.path.join(nccl_path, "include")
+        lib_path = os.path.join(nccl_path, "lib")
+        return include_path, lib_path
+    except (ImportError, AttributeError, IndexError):
+        # Fallback to system NCCL
+        return os.path.join(CUDA_HOME, "include"), os.path.join(CUDA_HOME, "lib64")
+
+NCCL_INCLUDE, NCCL_LIB = get_nccl_paths()
+print(f"NCCL include: {NCCL_INCLUDE}")
+print(f"NCCL lib: {NCCL_LIB}")
+
+# Include directories - use system CUDA + PyTorch NCCL
 include_dirs = [
     os.path.join(os.path.dirname(__file__), "csrc", "include"),
+    os.path.join(os.path.dirname(__file__), "csrc", "distributed"),
     os.path.join(CUDA_HOME, "include"),
+    NCCL_INCLUDE,  # NCCL headers from PyTorch
 ] + get_cutlass_include()
 
 print(f"CUDA_HOME: {CUDA_HOME}")
@@ -78,7 +99,8 @@ setup(
                 "cxx": ["-O3", "-std=c++17", f"-I{CUDA_HOME}/include"],
                 "nvcc": cuda_flags,
             },
-            library_dirs=[os.path.join(CUDA_HOME, "lib64")],
+            library_dirs=[os.path.join(CUDA_HOME, "lib64"), NCCL_LIB],
+            libraries=["nccl"],  # Link NCCL for distributed ops
         ),
     ],
     cmdclass={"build_ext": BuildExtension},

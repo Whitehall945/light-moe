@@ -192,3 +192,94 @@ def get_nccl_comm_from_group(group: dist.ProcessGroup):
     except Exception:
         # Fallback: return None and use PyTorch's all_to_all instead
         return None
+
+
+# ============================================================================
+# Native CUDA Implementation (Option B - Self-managed NCCL)
+# ============================================================================
+
+class NativeDistContext:
+    """
+    Native distributed context using hand-written CUDA operators.
+    
+    Uses torch.distributed for control plane (ID exchange),
+    but native NCCL calls for data plane (better for overlap/quantization).
+    
+    Usage:
+        # Initialize (must be called by all ranks)
+        ctx = NativeDistContext()
+        
+        # AlltoAll tokens
+        recv_tokens = ctx.all_to_all(tokens, expert_ids)
+        
+        # Cleanup (automatic on deletion)
+        del ctx
+    """
+    
+    def __init__(self):
+        """Initialize native distributed context."""
+        from light_moe._C import DistContext, get_nccl_unique_id
+        
+        if not dist.is_initialized():
+            raise RuntimeError("torch.distributed must be initialized first")
+        
+        self.rank = dist.get_rank()
+        self.world_size = dist.get_world_size()
+        
+        # Create C++ context
+        self._ctx = DistContext(self.rank, self.world_size)
+        
+        # Exchange NCCL unique ID using PyTorch's control plane
+        if self.rank == 0:
+            uid = get_nccl_unique_id()
+        else:
+            uid = None
+        
+        # Broadcast ID to all ranks
+        obj_list = [uid]
+        dist.broadcast_object_list(obj_list, src=0)
+        uid = obj_list[0]
+        
+        # Initialize NCCL communicator in C++ layer
+        self._ctx.init(uid)
+        
+        if self.rank == 0:
+            print(f"[NativeDistContext] Initialized with world_size={self.world_size}")
+    
+    def all_to_all(
+        self, 
+        tokens: torch.Tensor, 
+        expert_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        AlltoAll token distribution using native CUDA implementation.
+        
+        Args:
+            tokens: [num_tokens, hidden_dim] (float16)
+            expert_ids: [num_tokens] (int64) - expert assignment
+            
+        Returns:
+            recv_tokens: [recv_count, hidden_dim] (float16)
+        """
+        from light_moe._C import moe_all_to_all
+        return moe_all_to_all(tokens, expert_ids, self._ctx)
+    
+    def get_counts(
+        self, 
+        expert_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Get send/recv token counts for AlltoAll.
+        
+        Args:
+            expert_ids: [num_tokens] (int64)
+            
+        Returns:
+            (send_counts, recv_counts), each [world_size] (int32)
+        """
+        from light_moe._C import get_all_to_all_counts
+        return get_all_to_all_counts(expert_ids, self._ctx)
+    
+    def is_initialized(self) -> bool:
+        """Check if context is initialized."""
+        return self._ctx.is_initialized()
