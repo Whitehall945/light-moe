@@ -283,3 +283,23 @@ class NativeDistContext:
     def is_initialized(self) -> bool:
         """Check if context is initialized."""
         return self._ctx.is_initialized()
+    
+    def all_to_all_quantized(
+        self,
+        tokens: torch.Tensor,
+        expert_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        INT8 Quantized AlltoAll for 2x bandwidth reduction.
+        
+        Flow: FP16 → INT8 (quantize) → communicate → INT8 → FP16 (dequantize)
+        
+        Args:
+            tokens: [num_tokens, hidden_dim] (float16)
+            expert_ids: [num_tokens] (int64) - expert assignments
+            
+        Returns:
+            recv_tokens: [recv_count, hidden_dim] (float16, dequantized)
+        """
+        from light_moe._C import moe_all_to_all_quantized
+        return moe_all_to_all_quantized(tokens, expert_ids, self._ctx)

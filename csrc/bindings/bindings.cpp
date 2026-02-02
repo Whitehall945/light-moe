@@ -201,5 +201,24 @@ PYBIND11_MODULE(_C, m) {
           Returns:
               Tuple of (send_counts, recv_counts), each [world_size], dtype=int32
           )doc");
+    
+    // Phase 3: INT8 Quantized AlltoAll
+    m.def("moe_all_to_all_quantized", &light_moe::distributed::moe_all_to_all_quantized,
+          py::arg("tokens"),
+          py::arg("expert_ids"),
+          py::arg("ctx"),
+          R"doc(
+          INT8 Quantized MoE AlltoAll for 2x bandwidth reduction.
+          
+          Flow: FP16 → INT8 (quantize) → communicate → INT8 → FP16 (dequantize)
+          
+          Args:
+              tokens: [num_tokens, hidden_dim], dtype=float16
+              expert_ids: [num_tokens], dtype=int64
+              ctx: DistContext
+              
+          Returns:
+              recv_tokens: [recv_count, hidden_dim], dtype=float16 (dequantized)
+          )doc");
 }
 

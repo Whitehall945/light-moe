@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Phase 2 Benchmark: Hybrid Overlap Approach
+Phase 2/3 Benchmark: Hybrid Overlap with Optional INT8 Quantization
 
 Uses native CUDA all_to_all (with token routing) + PyTorch stream overlap.
-This is simpler and more robust than writing custom async C++ code.
+Phase 3 adds INT8 quantization for 2x bandwidth reduction.
 
-Run: torchrun --nproc_per_node=8 benchmarks/bench_hybrid_overlap.py
+Run: 
+  FP16: torchrun --nproc_per_node=8 benchmarks/bench_hybrid_overlap.py
+  INT8: torchrun --nproc_per_node=8 benchmarks/bench_hybrid_overlap.py --quantized
 """
 
 import os
@@ -23,16 +25,17 @@ def init_distributed():
     return dist.get_rank(), dist.get_world_size()
 
 
-def bench_serial(ctx, tokens, expert_ids, num_iters=10):
+def bench_serial(ctx, tokens, expert_ids, num_iters=10, quantized=False):
     """Baseline: Serial AlltoAll + GEMM (no overlap)."""
     hidden_dim = tokens.size(1)
-    world_size = ctx.world_size
     
     weights = torch.randn(hidden_dim, hidden_dim, device='cuda', dtype=torch.float16)
     
+    all_to_all_fn = ctx.all_to_all_quantized if quantized else ctx.all_to_all
+    
     # Warmup
     for _ in range(3):
-        recv = ctx.all_to_all(tokens, expert_ids)
+        recv = all_to_all_fn(tokens, expert_ids)
         out = torch.matmul(recv, weights)
         torch.cuda.synchronize()
     
@@ -41,7 +44,7 @@ def bench_serial(ctx, tokens, expert_ids, num_iters=10):
     start = time.perf_counter()
     
     for _ in range(num_iters):
-        recv = ctx.all_to_all(tokens, expert_ids)
+        recv = all_to_all_fn(tokens, expert_ids)
         out = torch.matmul(recv, weights)
         torch.cuda.synchronize()
     
@@ -49,7 +52,7 @@ def bench_serial(ctx, tokens, expert_ids, num_iters=10):
     return elapsed
 
 
-def bench_overlap_hybrid(ctx, tokens, expert_ids, num_chunks=4, num_iters=10):
+def bench_overlap_hybrid(ctx, tokens, expert_ids, num_chunks=4, num_iters=10, quantized=False):
     """
     Hybrid overlap: Use native all_to_all in stream context.
     
@@ -58,9 +61,10 @@ def bench_overlap_hybrid(ctx, tokens, expert_ids, num_chunks=4, num_iters=10):
     """
     hidden_dim = tokens.size(1)
     num_tokens = tokens.size(0)
-    world_size = ctx.world_size
     
     weights = torch.randn(hidden_dim, hidden_dim, device='cuda', dtype=torch.float16)
+    
+    all_to_all_fn = ctx.all_to_all_quantized if quantized else ctx.all_to_all
     
     chunk_size = num_tokens // num_chunks
     
@@ -77,7 +81,7 @@ def bench_overlap_hybrid(ctx, tokens, expert_ids, num_chunks=4, num_iters=10):
         for i in range(num_chunks):
             chunk_t, chunk_e = get_chunk(i)
             with torch.cuda.stream(comm_stream):
-                recv = ctx.all_to_all(chunk_t, chunk_e)
+                recv = all_to_all_fn(chunk_t, chunk_e)
             comm_stream.synchronize()
             out = torch.matmul(recv, weights)
         torch.cuda.synchronize()
@@ -93,7 +97,7 @@ def bench_overlap_hybrid(ctx, tokens, expert_ids, num_chunks=4, num_iters=10):
         # Start first communication
         chunk_t, chunk_e = get_chunk(0)
         with torch.cuda.stream(comm_stream):
-            recv_buffers[0] = ctx.all_to_all(chunk_t, chunk_e)
+            recv_buffers[0] = all_to_all_fn(chunk_t, chunk_e)
             events[0].record(comm_stream)
         
         # Pipeline: overlap comm[i+1] with compute[i]
@@ -101,7 +105,7 @@ def bench_overlap_hybrid(ctx, tokens, expert_ids, num_chunks=4, num_iters=10):
             # Issue next communication
             chunk_t, chunk_e = get_chunk(i)
             with torch.cuda.stream(comm_stream):
-                recv_buffers[i] = ctx.all_to_all(chunk_t, chunk_e)
+                recv_buffers[i] = all_to_all_fn(chunk_t, chunk_e)
                 events[i].record(comm_stream)
             
             # Wait for previous comm and compute
@@ -124,6 +128,7 @@ def main():
     parser.add_argument('--hidden', type=int, default=4096)
     parser.add_argument('--chunks', type=int, default=4)
     parser.add_argument('--iters', type=int, default=20)
+    parser.add_argument('--quantized', action='store_true', help='Use INT8 quantized AlltoAll')
     args = parser.parse_args()
     
     rank, world_size = init_distributed()
@@ -134,9 +139,11 @@ def main():
     tokens = torch.randn(args.tokens, args.hidden, device='cuda', dtype=torch.float16)
     expert_ids = torch.randint(0, world_size, (args.tokens,), device='cuda', dtype=torch.int64)
     
+    mode = "INT8 Quantized" if args.quantized else "FP16"
+    
     if rank == 0:
         print(f"\n{'='*60}")
-        print("Hybrid Overlap Benchmark (Native AlltoAll + PyTorch Streams)")
+        print(f"Hybrid Overlap Benchmark ({mode})")
         print(f"{'='*60}")
         print(f"Tokens: {args.tokens}, Hidden: {args.hidden}, Chunks: {args.chunks}")
         print(f"World size: {world_size}")
@@ -144,20 +151,20 @@ def main():
     
     dist.barrier()
     
-    # 1. Serial baseline with native all_to_all
-    serial_time = bench_serial(ctx, tokens, expert_ids, args.iters)
+    # 1. Serial baseline
+    serial_time = bench_serial(ctx, tokens, expert_ids, args.iters, args.quantized)
     
     dist.barrier()
     
     # 2. Hybrid overlap
-    overlap_time = bench_overlap_hybrid(ctx, tokens, expert_ids, args.chunks, args.iters)
+    overlap_time = bench_overlap_hybrid(ctx, tokens, expert_ids, args.chunks, args.iters, args.quantized)
     
     dist.barrier()
     
     if rank == 0:
-        print(f"Results:")
-        print(f"  Serial (native all_to_all):   {serial_time:8.2f} ms")
-        print(f"  Hybrid overlap ({args.chunks} chunks):   {overlap_time:8.2f} ms")
+        print(f"Results ({mode}):")
+        print(f"  Serial:               {serial_time:8.2f} ms")
+        print(f"  Overlap ({args.chunks} chunks):     {overlap_time:8.2f} ms")
         print()
         
         speedup = serial_time / overlap_time if overlap_time > 0 else 0

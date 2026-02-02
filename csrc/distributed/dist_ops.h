@@ -46,13 +46,11 @@ public:
     int getWorldSize() const { return world_size_; }
     bool isInitialized() const { return initialized_; }
 
-    // Internal accessors (implementation in .cu file)
+    // Internal accessor (implementation in .cu file)
     void* getComm() const;      // Returns ncclComm_t as void*
-    void* getStream() const;    // Returns cudaStream_t as void*
 
 private:
     void* comm_ = nullptr;      // ncclComm_t
-    void* stream_ = nullptr;    // cudaStream_t
     int rank_;
     int world_size_;
     bool initialized_ = false;
@@ -90,6 +88,26 @@ torch::Tensor moe_all_to_all(
  * Get send/recv counts for AlltoAll (useful for backward pass)
  */
 std::tuple<torch::Tensor, torch::Tensor> get_all_to_all_counts(
+    torch::Tensor expert_ids,
+    DistContext& ctx
+);
+
+// ============================================================================
+// Phase 3: INT8 Quantized AlltoAll for 2x Bandwidth Reduction
+// ============================================================================
+
+/**
+ * Quantized MoE AlltoAll: FP16 → INT8 → communicate → INT8 → FP16
+ * 
+ * Uses per-token absmax quantization to reduce bandwidth by ~50%.
+ * 
+ * @param tokens      [num_tokens, hidden_dim] in FP16
+ * @param expert_ids  [num_tokens] expert assignments
+ * @param ctx         DistContext
+ * @return            [recv_count, hidden_dim] in FP16 (dequantized)
+ */
+torch::Tensor moe_all_to_all_quantized(
+    torch::Tensor tokens,
     torch::Tensor expert_ids,
     DistContext& ctx
 );
