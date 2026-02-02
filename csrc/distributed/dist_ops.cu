@@ -360,9 +360,9 @@ torch::Tensor moe_all_to_all(
         stream
     );
 
-    // TODO(Phase 2): Remove this sync for async operation.
-    // Return cudaEvent_t that downstream kernels can wait on instead.
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Phase 2: No sync here! The caller is responsible for synchronization.
+    // For overlap, call this on a separate stream and use events to coordinate.
+    // For sync usage, call torch.cuda.synchronize() after this function.
     return recv_tokens;
 }
 
