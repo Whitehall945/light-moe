@@ -1,36 +1,42 @@
 #!/usr/bin/env python3
 """
-Distributed MoE Layer Performance Benchmark
+Phase 4 Complete Distributed MoE Benchmark: All Communication Modes
 
-Measures throughput and latency of the distributed MoE layer.
+Tests the COMPLETE DistributedMoELayer (with ALL handwritten CUDA kernels)
+across different communication configurations:
 
-Run with: torchrun --nproc_per_node=8 benchmarks/bench_distributed_moe.py
+1. PyTorch Distributed Reference (torch.distributed.all_to_all + PyTorch ops)
+2. FP16 Serial (Native CUDA AlltoAll + all handwritten kernels)
+3. INT8 Serial (Quantized AlltoAll + all handwritten kernels)  
+4. FP16 Chunked Overlap (Pipelined communication + computation)
+5. INT8 Chunked Overlap (Quantized + pipelined)
+
+Handwritten CUDA kernels used in DistributedMoELayer:
+- fused_gate_topk.cu   - Fused GEMM + Softmax + TopK (CuTe)
+- permute.cu           - Token routing for AlltoAll
+- grouped_gemm.cu      - CUTLASS GroupedGEMM + SwiGLU
+- dist_ops.cu          - Native AlltoAll with token routing
+
+Run: torchrun --nproc_per_node=8 tests/bench_dist_moe_all_modes.py
 """
 
 import os
-import sys
 import time
-import argparse
 import torch
 import torch.distributed as dist
-from typing import List, Tuple
+from typing import Tuple
 
 
 def init_distributed():
-    """Initialize distributed environment."""
     if not dist.is_initialized():
         dist.init_process_group(backend='nccl')
-    
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     torch.cuda.set_device(local_rank)
-    
     return dist.get_rank(), dist.get_world_size()
 
 
-def benchmark_fn(fn, warmup: int = 10, iterations: int = 100) -> Tuple[float, float]:
-    """
-    Benchmark a function, returning mean and std time in milliseconds.
-    """
+def benchmark_fn(fn, warmup=5, iters=20) -> Tuple[float, float]:
+    """Benchmark a function, return mean and std in ms."""
     # Warmup
     for _ in range(warmup):
         fn()
@@ -38,36 +44,38 @@ def benchmark_fn(fn, warmup: int = 10, iterations: int = 100) -> Tuple[float, fl
     
     # Benchmark
     times = []
-    for _ in range(iterations):
+    for _ in range(iters):
         start = time.perf_counter()
         fn()
         torch.cuda.synchronize()
-        end = time.perf_counter()
-        times.append((end - start) * 1000)  # ms
+        times.append((time.perf_counter() - start) * 1000)
     
-    mean_time = sum(times) / len(times)
-    std_time = (sum((t - mean_time) ** 2 for t in times) / len(times)) ** 0.5
-    
-    return mean_time, std_time
+    mean_t = sum(times) / len(times)
+    std_t = (sum((t - mean_t)**2 for t in times) / len(times)) ** 0.5
+    return mean_t, std_t
 
 
-def benchmark_distributed_moe(
-    batch_size: int,
-    seq_len: int,
-    hidden_dim: int,
-    intermediate_dim: int,
-    top_k: int,
-    use_quantized: bool,
-    warmup: int = 10,
-    iterations: int = 100,
-):
-    """
-    Benchmark distributed MoE layer.
-    """
-    rank, world_size = dist.get_rank(), dist.get_world_size()
-    num_experts = world_size
-    num_tokens = batch_size * seq_len
+def bench_pytorch_distributed(batch_size, seq_len, hidden_dim, intermediate_dim,
+                              num_experts, top_k, iters=20):
+    """PyTorch distributed reference using torch.distributed.all_to_all."""
+    from light_moe.layers.distributed_moe_layer import DistributedMoELayerPyTorch
     
+    layer = DistributedMoELayerPyTorch(
+        hidden_dim=hidden_dim,
+        intermediate_dim=intermediate_dim,
+        num_experts=num_experts,
+        top_k=top_k,
+    ).cuda()
+    
+    x = torch.randn(batch_size, seq_len, hidden_dim, device='cuda', dtype=torch.float16)
+    
+    mean_t, std_t = benchmark_fn(lambda: layer(x), warmup=5, iters=iters)
+    return mean_t, std_t
+
+
+def bench_distributed_moe_serial(batch_size, seq_len, hidden_dim, intermediate_dim,
+                                  num_experts, top_k, quantized=False, iters=20):
+    """DistributedMoELayer with serial (non-overlapped) communication."""
     from light_moe.layers.distributed_moe_layer import DistributedMoELayer
     
     layer = DistributedMoELayer(
@@ -75,187 +83,166 @@ def benchmark_distributed_moe(
         intermediate_dim=intermediate_dim,
         num_experts=num_experts,
         top_k=top_k,
-        use_quantized_comm=use_quantized,
+        use_quantized_comm=quantized,
     ).cuda()
     
-    hidden_states = torch.randn(
-        batch_size, seq_len, hidden_dim,
-        device='cuda', dtype=torch.float16
-    )
+    x = torch.randn(batch_size, seq_len, hidden_dim, device='cuda', dtype=torch.float16)
     
-    def run_forward():
-        with torch.no_grad():
-            _ = layer(hidden_states)
-    
-    mean_time, std_time = benchmark_fn(run_forward, warmup, iterations)
-    
-    # Calculate throughput
-    tokens_per_sec = num_tokens / (mean_time / 1000)
-    
-    return mean_time, std_time, tokens_per_sec
+    mean_t, std_t = benchmark_fn(lambda: layer(x), warmup=5, iters=iters)
+    return mean_t, std_t
 
 
-def benchmark_single_gpu_moe(
-    batch_size: int,
-    seq_len: int,
-    hidden_dim: int,
-    intermediate_dim: int,
-    num_experts: int,
-    top_k: int,
-    warmup: int = 10,
-    iterations: int = 100,
-):
+def bench_distributed_moe_overlap(batch_size, seq_len, hidden_dim, intermediate_dim,
+                                   num_experts, top_k, quantized=False, num_chunks=4, iters=20):
     """
-    Benchmark single-GPU MoE layer (all experts on one GPU).
-    """
-    from light_moe.layers import LightMoELayer
+    DistributedMoELayer with TRUE communication-computation overlap.
     
-    layer = LightMoELayer(
+    Uses the layer's internal forward_overlap() method which properly
+    pipelines AlltoAll communication with expert computation.
+    """
+    from light_moe.layers.distributed_moe_layer import DistributedMoELayer
+    
+    layer = DistributedMoELayer(
         hidden_dim=hidden_dim,
         intermediate_dim=intermediate_dim,
         num_experts=num_experts,
         top_k=top_k,
+        use_quantized_comm=quantized,
     ).cuda()
     
-    hidden_states = torch.randn(
-        batch_size, seq_len, hidden_dim,
-        device='cuda', dtype=torch.float16
-    )
+    x = torch.randn(batch_size, seq_len, hidden_dim, device='cuda', dtype=torch.float16)
     
-    def run_forward():
-        with torch.no_grad():
-            _ = layer(hidden_states)
+    # Use the layer's built-in overlap forward
+    def overlap_forward():
+        return layer.forward_overlap(x, num_chunks=num_chunks)
     
-    mean_time, std_time = benchmark_fn(run_forward, warmup, iterations)
-    
-    num_tokens = batch_size * seq_len
-    tokens_per_sec = num_tokens / (mean_time / 1000)
-    
-    return mean_time, std_time, tokens_per_sec
-
-
-def run_benchmark_suite(args):
-    """Run complete benchmark suite."""
-    rank, world_size = dist.get_rank(), dist.get_world_size()
-    
-    if rank == 0:
-        print("="*80)
-        print("Distributed MoE Performance Benchmark")
-        print("="*80)
-        print(f"World size: {world_size} GPUs")
-        print(f"Configuration:")
-        print(f"  - Hidden dim: {args.hidden_dim}")
-        print(f"  - Intermediate dim: {args.intermediate_dim}")
-        print(f"  - Experts: {world_size}")
-        print(f"  - Top-K: {args.top_k}")
-        print(f"  - Warmup: {args.warmup}, Iterations: {args.iterations}")
-        print("="*80)
-    
-    dist.barrier()
-    
-    # Test configurations
-    configs = [
-        (16, 64),    # batch=16, seq=64 -> 1024 tokens
-        (32, 64),    # 2048 tokens
-        (64, 128),   # 8192 tokens
-        (128, 128),  # 16384 tokens
-        (256, 128),  # 32768 tokens
-    ]
-    
-    results = []
-    
-    for batch_size, seq_len in configs:
-        num_tokens = batch_size * seq_len
-        
-        # Distributed FP16
-        mean_fp16, std_fp16, tps_fp16 = benchmark_distributed_moe(
-            batch_size, seq_len,
-            args.hidden_dim, args.intermediate_dim,
-            args.top_k, use_quantized=False,
-            warmup=args.warmup, iterations=args.iterations
-        )
-        
-        # Distributed INT8
-        mean_int8, std_int8, tps_int8 = benchmark_distributed_moe(
-            batch_size, seq_len,
-            args.hidden_dim, args.intermediate_dim,
-            args.top_k, use_quantized=True,
-            warmup=args.warmup, iterations=args.iterations
-        )
-        
-        # Single GPU reference (only on rank 0)
-        if rank == 0:
-            mean_single, std_single, tps_single = benchmark_single_gpu_moe(
-                batch_size, seq_len,
-                args.hidden_dim, args.intermediate_dim,
-                world_size, args.top_k,
-                warmup=args.warmup, iterations=args.iterations
-            )
-        else:
-            mean_single, std_single, tps_single = 0.0, 0.0, 0.0
-        
-        dist.barrier()
-        
-        results.append({
-            'tokens': num_tokens,
-            'batch': batch_size,
-            'seq': seq_len,
-            'dist_fp16_ms': mean_fp16,
-            'dist_fp16_std': std_fp16,
-            'dist_fp16_tps': tps_fp16,
-            'dist_int8_ms': mean_int8,
-            'dist_int8_std': std_int8,
-            'dist_int8_tps': tps_int8,
-            'single_ms': mean_single,
-            'single_tps': tps_single,
-        })
-    
-    # Print results
-    if rank == 0:
-        print("\n" + "="*80)
-        print("Results")
-        print("="*80)
-        print(f"{'Tokens':>8} | {'Dist FP16':>12} | {'Dist INT8':>12} | {'Single GPU':>12} | {'INT8 Speedup':>12}")
-        print(f"{'':>8} | {'(ms)':>12} | {'(ms)':>12} | {'(ms)':>12} | {'':>12}")
-        print("-"*80)
-        
-        for r in results:
-            int8_speedup = r['dist_fp16_ms'] / r['dist_int8_ms'] if r['dist_int8_ms'] > 0 else 0
-            print(f"{r['tokens']:>8} | {r['dist_fp16_ms']:>10.2f}ms | {r['dist_int8_ms']:>10.2f}ms | {r['single_ms']:>10.2f}ms | {int8_speedup:>10.2f}x")
-        
-        print("\n" + "="*80)
-        print("Throughput (tokens/sec)")
-        print("="*80)
-        print(f"{'Tokens':>8} | {'Dist FP16':>15} | {'Dist INT8':>15} | {'Single GPU':>15}")
-        print("-"*80)
-        
-        for r in results:
-            print(f"{r['tokens']:>8} | {r['dist_fp16_tps']:>12,.0f} tps | {r['dist_int8_tps']:>12,.0f} tps | {r['single_tps']:>12,.0f} tps")
-        
-        print("="*80)
+    mean_t, std_t = benchmark_fn(overlap_forward, warmup=5, iters=iters)
+    return mean_t, std_t
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Distributed MoE Benchmark")
-    parser.add_argument("--hidden_dim", type=int, default=2048, help="Hidden dimension")
-    parser.add_argument("--intermediate_dim", type=int, default=5504, help="Intermediate dimension")
-    parser.add_argument("--top_k", type=int, default=2, help="Top-K experts per token")
-    parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
-    parser.add_argument("--iterations", type=int, default=100, help="Benchmark iterations")
-    args = parser.parse_args()
-    
     rank, world_size = init_distributed()
     
-    try:
-        run_benchmark_suite(args)
-    except Exception as e:
-        if rank == 0:
-            print(f"ERROR: {e}")
-            import traceback
-            traceback.print_exc()
-    finally:
-        dist.destroy_process_group()
+    # Configuration
+    batch_size = 64
+    seq_len = 64
+    hidden_dim = 2048
+    intermediate_dim = 5504
+    num_experts = world_size  # 8 experts
+    top_k = 2
+    num_iters = 20
+    num_chunks = 4
+    
+    num_tokens = batch_size * seq_len
+    
+    if rank == 0:
+        print("\n" + "=" * 80)
+        print("Phase 4 Complete Distributed MoE Benchmark: All Communication Modes")
+        print("=" * 80)
+        print(f"Configuration:")
+        print(f"  Batch: {batch_size}, Seq: {seq_len}, Tokens: {num_tokens}")
+        print(f"  Hidden: {hidden_dim}, Intermediate: {intermediate_dim}")
+        print(f"  Experts: {num_experts} (distributed across {world_size} GPUs)")
+        print(f"  Top-K: {top_k}, Iterations: {num_iters}")
+        print("=" * 80)
+        print()
+        print("Handwritten CUDA kernels:")
+        print("  • fused_gate_topk.cu   - Fused GEMM + Softmax + TopK (CuTe)")
+        print("  • grouped_gemm.cu      - CUTLASS GroupedGEMM + SwiGLU")
+        print("  • dist_ops.cu          - Native AlltoAll with routing")
+        print("=" * 80 + "\n")
+    
+    dist.barrier()
+    results = {}
+    
+    # 1. PyTorch Distributed Reference
+    if rank == 0:
+        print("[1/5] Testing: PyTorch Distributed Reference...")
+    mean_t, _ = bench_pytorch_distributed(
+        batch_size, seq_len, hidden_dim, intermediate_dim, num_experts, top_k, num_iters
+    )
+    results['pytorch_dist'] = mean_t
+    dist.barrier()
+    
+    # 2. FP16 Serial
+    if rank == 0:
+        print("[2/5] Testing: FP16 Serial (all handwritten CUDA kernels)...")
+    mean_t, _ = bench_distributed_moe_serial(
+        batch_size, seq_len, hidden_dim, intermediate_dim, num_experts, top_k, 
+        quantized=False, iters=num_iters
+    )
+    results['fp16_serial'] = mean_t
+    dist.barrier()
+    
+    # 3. INT8 Serial
+    if rank == 0:
+        print("[3/5] Testing: INT8 Serial (quantized communication)...")
+    mean_t, _ = bench_distributed_moe_serial(
+        batch_size, seq_len, hidden_dim, intermediate_dim, num_experts, top_k, 
+        quantized=True, iters=num_iters
+    )
+    results['int8_serial'] = mean_t
+    dist.barrier()
+    
+    # 4. FP16 Overlap
+    if rank == 0:
+        print(f"[4/5] Testing: FP16 Overlap ({num_chunks} chunks)...")
+    mean_t, _ = bench_distributed_moe_overlap(
+        batch_size, seq_len, hidden_dim, intermediate_dim, num_experts, top_k,
+        quantized=False, num_chunks=num_chunks, iters=num_iters
+    )
+    results['fp16_overlap'] = mean_t
+    dist.barrier()
+    
+    # 5. INT8 Overlap
+    if rank == 0:
+        print(f"[5/5] Testing: INT8 Overlap ({num_chunks} chunks)...")
+    mean_t, _ = bench_distributed_moe_overlap(
+        batch_size, seq_len, hidden_dim, intermediate_dim, num_experts, top_k,
+        quantized=True, num_chunks=num_chunks, iters=num_iters
+    )
+    results['int8_overlap'] = mean_t
+    dist.barrier()
+    
+    # Print results
+    if rank == 0:
+        print("\n" + "=" * 80)
+        print("RESULTS")
+        print("=" * 80)
+        
+        baseline = results['pytorch_dist']
+        
+        print(f"\n{'Mode':<35} | {'Latency (ms)':>12} | {'vs PyTorch':>12} | {'Status':>8}")
+        print("-" * 80)
+        
+        for key, label in [
+            ('pytorch_dist', 'PyTorch Distributed Reference'),
+            ('fp16_serial', 'FP16 Serial'),
+            ('int8_serial', 'INT8 Serial'),
+            ('fp16_overlap', f'FP16 Overlap ({num_chunks} chunks)'),
+            ('int8_overlap', f'INT8 Overlap ({num_chunks} chunks)'),
+        ]:
+            t = results[key]
+            speedup = baseline / t if t > 0 else 0
+            status = "✓" if speedup >= 1.0 else "→"
+            print(f"{label:<35} | {t:>10.2f}ms | {speedup:>10.2f}x | {status:>8}")
+        
+        print("\n" + "=" * 80)
+        print("ANALYSIS")
+        print("=" * 80)
+        
+        int8_vs_fp16 = results['fp16_serial'] / results['int8_serial'] if results['int8_serial'] > 0 else 0
+        overlap_vs_serial = results['fp16_serial'] / results['fp16_overlap'] if results['fp16_overlap'] > 0 else 0
+        best = min(results['int8_serial'], results['int8_overlap'])
+        best_speedup = baseline / best if best > 0 else 0
+        
+        print(f"  INT8 vs FP16 (serial):       {int8_vs_fp16:.2f}x (bandwidth reduction)")
+        print(f"  Overlap vs Serial (FP16):    {overlap_vs_serial:.2f}x (pipeline hiding)")
+        print(f"  Best config vs PyTorch:      {best_speedup:.2f}x speedup")
+        print("=" * 80 + "\n")
+    
+    dist.destroy_process_group()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
