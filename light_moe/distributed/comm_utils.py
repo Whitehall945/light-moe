@@ -212,12 +212,23 @@ class NativeDistContext:
         # AlltoAll tokens
         recv_tokens = ctx.all_to_all(tokens, expert_ids)
         
-        # Cleanup (automatic on deletion)
-        del ctx
+        # Note: Don't delete ctx - it's a singleton now
     """
     
+    _instance = None  # Singleton instance
+    
+    def __new__(cls):
+        """Create singleton instance."""
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
+    
     def __init__(self):
-        """Initialize native distributed context."""
+        """Initialize native distributed context (only once)."""
+        if self._initialized:
+            return
+        
         from light_moe._C import DistContext, get_nccl_unique_id
         
         if not dist.is_initialized():
@@ -242,6 +253,8 @@ class NativeDistContext:
         
         # Initialize NCCL communicator in C++ layer
         self._ctx.init(uid)
+        
+        self._initialized = True
         
         if self.rank == 0:
             print(f"[NativeDistContext] Initialized with world_size={self.world_size}")

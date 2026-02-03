@@ -255,12 +255,15 @@ torch::Tensor moe_all_to_all(
     int block_size = 256;
     int grid_size = (num_tokens + block_size - 1) / block_size;
     
-    count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
-        expert_ids_int.data_ptr<int32_t>(),
-        send_counts.data_ptr<int32_t>(),
-        num_tokens,
-        world_size
-    );
+    // Guard: only launch kernel if there are tokens to count
+    if (num_tokens > 0) {
+        count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
+            expert_ids_int.data_ptr<int32_t>(),
+            send_counts.data_ptr<int32_t>(),
+            num_tokens,
+            world_size
+        );
+    }
 
     // Step 2: Exchange counts
     auto recv_counts = torch::zeros({world_size}, 
@@ -303,16 +306,17 @@ torch::Tensor moe_all_to_all(
     auto atomic_counters = torch::zeros({world_size}, 
         torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
 
-    compute_write_positions_kernel<<<grid_size, block_size, 0, stream>>>(
-        expert_ids_int.data_ptr<int32_t>(),
-        d_send_displs.data_ptr<int32_t>(),
-        positions.data_ptr<int32_t>(),
-        atomic_counters.data_ptr<int32_t>(),
-        num_tokens,
-        world_size
-    );
-
+    // Guard: only launch kernels if there are tokens to process
     if (num_tokens > 0) {
+        compute_write_positions_kernel<<<grid_size, block_size, 0, stream>>>(
+            expert_ids_int.data_ptr<int32_t>(),
+            d_send_displs.data_ptr<int32_t>(),
+            positions.data_ptr<int32_t>(),
+            atomic_counters.data_ptr<int32_t>(),
+            num_tokens,
+            world_size
+        );
+
         pack_tokens_kernel<<<num_tokens, 256, 0, stream>>>(
             reinterpret_cast<const half*>(tokens_half.data_ptr<at::Half>()),
             positions.data_ptr<int32_t>(),
@@ -376,12 +380,15 @@ std::tuple<torch::Tensor, torch::Tensor> get_all_to_all_counts(
     int block_size = 256;
     int grid_size = (num_tokens + block_size - 1) / block_size;
     
-    count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
-        expert_ids_int.data_ptr<int32_t>(),
-        send_counts.data_ptr<int32_t>(),
-        num_tokens,
-        world_size
-    );
+    // Guard: only launch kernel if there are tokens to count
+    if (num_tokens > 0) {
+        count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
+            expert_ids_int.data_ptr<int32_t>(),
+            send_counts.data_ptr<int32_t>(),
+            num_tokens,
+            world_size
+        );
+    }
 
     auto recv_counts = torch::zeros({world_size},
         torch::TensorOptions().dtype(torch::kInt32).device(expert_ids.device()));
@@ -467,12 +474,15 @@ torch::Tensor moe_all_to_all_quantized(
     int block_size = 256;
     int grid_size = (num_tokens + block_size - 1) / block_size;
     
-    count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
-        expert_ids_int.data_ptr<int32_t>(),
-        send_counts.data_ptr<int32_t>(),
-        num_tokens,
-        world_size
-    );
+    // Guard: only launch kernel if there are tokens to count
+    if (num_tokens > 0) {
+        count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
+            expert_ids_int.data_ptr<int32_t>(),
+            send_counts.data_ptr<int32_t>(),
+            num_tokens,
+            world_size
+        );
+    }
 
     // Step 2: Exchange counts to know recv sizes
     auto recv_counts = torch::zeros({world_size}, 
@@ -509,14 +519,17 @@ torch::Tensor moe_all_to_all_quantized(
     auto send_scales = torch::empty({num_tokens},
         torch::TensorOptions().dtype(torch::kFloat32).device(tokens.device()));
 
-    quantize_fp16_to_int8(
-        reinterpret_cast<const half*>(tokens_half.data_ptr<at::Half>()),
-        tokens_int8.data_ptr<int8_t>(),
-        send_scales.data_ptr<float>(),
-        num_tokens,
-        hidden_dim,
-        stream
-    );
+    // Guard: only quantize if there are tokens
+    if (num_tokens > 0) {
+        quantize_fp16_to_int8(
+            reinterpret_cast<const half*>(tokens_half.data_ptr<at::Half>()),
+            tokens_int8.data_ptr<int8_t>(),
+            send_scales.data_ptr<float>(),
+            num_tokens,
+            hidden_dim,
+            stream
+        );
+    }
 
     // Step 4: Compute write positions for packing
     auto d_send_displs = torch::from_blob(h_send_displs, {world_size}, 
@@ -526,14 +539,17 @@ torch::Tensor moe_all_to_all_quantized(
     auto atomic_counters = torch::zeros({world_size}, 
         torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
 
-    compute_write_positions_kernel<<<grid_size, block_size, 0, stream>>>(
-        expert_ids_int.data_ptr<int32_t>(),
-        d_send_displs.data_ptr<int32_t>(),
-        positions.data_ptr<int32_t>(),
-        atomic_counters.data_ptr<int32_t>(),
-        num_tokens,
-        world_size
-    );
+    // Guard: only launch kernel if there are tokens to process
+    if (num_tokens > 0) {
+        compute_write_positions_kernel<<<grid_size, block_size, 0, stream>>>(
+            expert_ids_int.data_ptr<int32_t>(),
+            d_send_displs.data_ptr<int32_t>(),
+            positions.data_ptr<int32_t>(),
+            atomic_counters.data_ptr<int32_t>(),
+            num_tokens,
+            world_size
+        );
+    }
 
     // Step 5: Pack INT8 tokens and scales
     auto packed_int8 = torch::empty({num_tokens, hidden_dim},
@@ -619,14 +635,17 @@ torch::Tensor moe_all_to_all_quantized(
     auto recv_tokens = torch::empty({total_recv, hidden_dim},
         torch::TensorOptions().dtype(torch::kFloat16).device(tokens.device()));
 
-    dequantize_int8_to_fp16(
-        recv_int8.data_ptr<int8_t>(),
-        recv_scales.data_ptr<float>(),
-        reinterpret_cast<half*>(recv_tokens.data_ptr<at::Half>()),
-        total_recv,
-        hidden_dim,
-        stream
-    );
+    // Guard: only dequantize if there are received tokens
+    if (total_recv > 0) {
+        dequantize_int8_to_fp16(
+            recv_int8.data_ptr<int8_t>(),
+            recv_scales.data_ptr<float>(),
+            reinterpret_cast<half*>(recv_tokens.data_ptr<at::Half>()),
+            total_recv,
+            hidden_dim,
+            stream
+        );
+    }
 
     // No sync - caller is responsible (for overlap)
     return recv_tokens;

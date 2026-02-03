@@ -265,9 +265,23 @@ void fused_gate_topk_cuda(
             DISPATCH_KERNEL(8, 2, 2048);
         } else if (hidden_dim == 1024) {
             DISPATCH_KERNEL(8, 2, 1024);
+        } else if (hidden_dim == 512) {
+            DISPATCH_KERNEL(8, 2, 512);
+        } else if (hidden_dim == 256) {
+            DISPATCH_KERNEL(8, 2, 256);
         } else {
-            // Dynamic hidden_dim version needed
-            DISPATCH_KERNEL(8, 2, 4096);  // Fallback
+            // Dynamic hidden_dim version - use closest larger size
+            TORCH_CHECK(false, "fused_gate_topk: unsupported hidden_dim ", hidden_dim);
+        }
+    } else if (num_experts == 4 && top_k == 2) {
+        if (hidden_dim == 512) {
+            DISPATCH_KERNEL(4, 2, 512);
+        } else if (hidden_dim == 256) {
+            DISPATCH_KERNEL(4, 2, 256);
+        } else if (hidden_dim == 1024) {
+            DISPATCH_KERNEL(4, 2, 1024);
+        } else {
+            TORCH_CHECK(false, "fused_gate_topk: unsupported config");
         }
     } else if (num_experts == 8 && top_k == 1) {
         DISPATCH_KERNEL(8, 1, 4096);
@@ -276,8 +290,8 @@ void fused_gate_topk_cuda(
     } else if (num_experts == 64 && top_k == 6) {
         DISPATCH_KERNEL(64, 6, 4096);
     } else {
-        // Generic fallback
-        DISPATCH_KERNEL(8, 2, 4096);
+        TORCH_CHECK(false, "fused_gate_topk: unsupported num_experts=", num_experts, 
+                    " top_k=", top_k, " hidden_dim=", hidden_dim);
     }
     
     #undef DISPATCH_KERNEL

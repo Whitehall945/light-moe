@@ -31,14 +31,18 @@ __global__ void count_tokens_per_expert_kernel(
     const int32_t* __restrict__ expert_indices,  // [num_tokens, top_k]
     int32_t* __restrict__ expert_counts,         // [num_experts]
     int num_tokens,
-    int top_k
+    int top_k,
+    int num_experts
 ) {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int total = num_tokens * top_k;
     
     if (tid < total) {
         int expert = expert_indices[tid];
-        atomicAdd(&expert_counts[expert], 1);
+        // Bounds check - skip if expert ID is invalid
+        if (expert >= 0 && expert < num_experts) {
+            atomicAdd(&expert_counts[expert], 1);
+        }
     }
 }
 
@@ -57,7 +61,9 @@ __global__ void permute_tokens_kernel(
     int32_t* __restrict__ expert_offsets,        // [num_experts]
     int num_tokens,
     int hidden_dim,
-    int top_k
+    int top_k,
+    int num_experts,
+    int max_output_tokens
 ) {
     int token_idx = blockIdx.x;
     int k_idx = blockIdx.y;
@@ -67,8 +73,14 @@ __global__ void permute_tokens_kernel(
     // Get expert assignment for this token-k pair
     int expert = expert_indices[token_idx * top_k + k_idx];
     
+    // Bounds check on expert
+    if (expert < 0 || expert >= num_experts) return;
+    
     // Atomically get position for this token in the expert's batch
     int pos = atomicAdd(&expert_offsets[expert], 1);
+    
+    // Bounds check on pos before writing
+    if (pos < 0 || pos >= max_output_tokens) return;
     
     // Copy hidden state to permuted position
     // Each thread in block handles part of hidden_dim
@@ -154,19 +166,14 @@ void permute_tokens_cuda(
     // Step 2: Count tokens per expert
     int count_blocks = (num_tokens * top_k + PERMUTE_BLOCK_SIZE - 1) / PERMUTE_BLOCK_SIZE;
     count_tokens_per_expert_kernel<<<count_blocks, PERMUTE_BLOCK_SIZE, 0, stream>>>(
-        expert_indices, expert_offsets, num_tokens, top_k
+        expert_indices, expert_offsets, num_tokens, top_k, num_experts
     );
     
     // Step 3: Compute exclusive prefix sum to get starting offsets
-    // We need to save a copy of counts and compute prefix sum
-    // For simplicity, use a temporary buffer
     int32_t* temp_offsets;
     CUDA_CHECK(cudaMallocAsync(&temp_offsets, (num_experts + 1) * sizeof(int32_t), stream));
-    CUDA_CHECK(cudaMemcpyAsync(temp_offsets, expert_offsets, 
-                                num_experts * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     
-    // Use CUB's DeviceScan for fully async prefix sum (no CPU sync!)
-    // Determine temporary storage requirements
+    // Use CUB's DeviceScan for prefix sum
     void* d_temp_storage = nullptr;
     size_t temp_storage_bytes = 0;
     cub::DeviceScan::ExclusiveSum(
@@ -185,15 +192,16 @@ void permute_tokens_cuda(
     
     CUDA_CHECK(cudaFreeAsync(d_temp_storage, stream));
     
-    // Reset to starting offsets for atomic increment
+    // Copy prefix sum offsets to temp_offsets for atomic counter use
     CUDA_CHECK(cudaMemcpyAsync(temp_offsets, expert_offsets, 
                                 num_experts * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     
     // Step 4: Permute tokens
+    int max_output_tokens = num_tokens * top_k;
     dim3 permute_grid(num_tokens, top_k);
     permute_tokens_kernel<<<permute_grid, PERMUTE_BLOCK_SIZE, 0, stream>>>(
         hidden_states, expert_indices, permuted_states, sorted_indices, temp_offsets,
-        num_tokens, hidden_dim, top_k
+        num_tokens, hidden_dim, top_k, num_experts, max_output_tokens
     );
     
     CUDA_CHECK(cudaFreeAsync(temp_offsets, stream));
