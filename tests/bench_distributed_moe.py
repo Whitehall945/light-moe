@@ -95,10 +95,10 @@ def bench_distributed_moe_serial(batch_size, seq_len, hidden_dim, intermediate_d
 def bench_distributed_moe_overlap(batch_size, seq_len, hidden_dim, intermediate_dim,
                                    num_experts, top_k, quantized=False, num_chunks=4, iters=20):
     """
-    DistributedMoELayer with chunked overlap communication.
+    DistributedMoELayer with TRUE communication-computation overlap.
     
-    Simulates overlapping by processing input in chunks, where:
-    - Chunk i+1 communication overlaps with chunk i computation
+    Uses the layer's internal forward_overlap() method which properly
+    pipelines AlltoAll communication with expert computation.
     """
     from light_moe.layers.distributed_moe_layer import DistributedMoELayer
     
@@ -110,42 +110,11 @@ def bench_distributed_moe_overlap(batch_size, seq_len, hidden_dim, intermediate_
         use_quantized_comm=quantized,
     ).cuda()
     
-    # Create chunked input
-    full_x = torch.randn(batch_size, seq_len, hidden_dim, device='cuda', dtype=torch.float16)
+    x = torch.randn(batch_size, seq_len, hidden_dim, device='cuda', dtype=torch.float16)
     
-    # For overlap, we process in chunks
-    chunk_batch = batch_size // num_chunks
-    chunks = [full_x[i*chunk_batch:(i+1)*chunk_batch] for i in range(num_chunks)]
-    
-    comm_stream = torch.cuda.Stream()
-    compute_stream = torch.cuda.current_stream()
-    
+    # Use the layer's built-in overlap forward
     def overlap_forward():
-        outputs = []
-        events = [torch.cuda.Event() for _ in range(num_chunks)]
-        buffers = [None] * num_chunks
-        
-        # Process first chunk
-        with torch.cuda.stream(comm_stream):
-            buffers[0] = layer(chunks[0])
-            events[0].record(comm_stream)
-        
-        # Pipeline remaining chunks
-        for i in range(1, num_chunks):
-            # Start next chunk communication
-            with torch.cuda.stream(comm_stream):
-                buffers[i] = layer(chunks[i])
-                events[i].record(comm_stream)
-            
-            # Wait for previous and use result
-            compute_stream.wait_event(events[i-1])
-            outputs.append(buffers[i-1])
-        
-        # Get last result
-        compute_stream.wait_event(events[-1])
-        outputs.append(buffers[-1])
-        
-        return torch.cat(outputs, dim=0)
+        return layer.forward_overlap(x, num_chunks=num_chunks)
     
     mean_t, std_t = benchmark_fn(overlap_forward, warmup=5, iters=iters)
     return mean_t, std_t

@@ -223,6 +223,7 @@ static void all_to_allv(
 // Public API Implementation
 // ============================================================================
 
+// Optimized version: Uses PyTorch argsort instead of pack kernel
 torch::Tensor moe_all_to_all(
     torch::Tensor tokens,
     torch::Tensor expert_ids,
@@ -240,32 +241,24 @@ torch::Tensor moe_all_to_all(
     int hidden_dim = tokens.size(1);
     int world_size = ctx.getWorldSize();
 
-    // Use PyTorch's current stream to respect caller's stream context (for overlap)
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     ncclComm_t comm = static_cast<ncclComm_t>(ctx.getComm());
 
-    // Convert to required types
+    // Convert to FP16
     torch::Tensor tokens_half = tokens.to(torch::kFloat16).contiguous();
-    torch::Tensor expert_ids_int = expert_ids.to(torch::kInt32).contiguous();
-
-    // Step 1: Count tokens per destination GPU
-    auto send_counts = torch::zeros({world_size}, 
-        torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
     
-    int block_size = 256;
-    int grid_size = (num_tokens + block_size - 1) / block_size;
+    // Step 1: Compute destination GPU for each token
+    auto dest_gpus = (expert_ids % world_size).to(torch::kInt64);
     
-    // Guard: only launch kernel if there are tokens to count
-    if (num_tokens > 0) {
-        count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
-            expert_ids_int.data_ptr<int32_t>(),
-            send_counts.data_ptr<int32_t>(),
-            num_tokens,
-            world_size
-        );
-    }
-
-    // Step 2: Exchange counts
+    // Step 2: Sort tokens by destination GPU using PyTorch argsort (FAST!)
+    auto sort_indices = torch::argsort(dest_gpus, /*stable=*/true);
+    auto sorted_tokens = tokens_half.index_select(0, sort_indices);
+    
+    // Step 3: Count tokens per destination - use bincount (faster than kernel)
+    auto send_counts = torch::bincount(dest_gpus, /*weights=*/{}, /*minlength=*/world_size)
+                        .to(torch::kInt32);
+    
+    // Step 4: Exchange counts with other GPUs
     auto recv_counts = torch::zeros({world_size}, 
         torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
 
@@ -276,13 +269,13 @@ torch::Tensor moe_all_to_all(
         stream
     );
 
-    // Copy counts to host
-    int h_send_counts[64], h_recv_counts[64];
-    CUDA_CHECK(cudaMemcpyAsync(h_send_counts, send_counts.data_ptr<int32_t>(),
-                                world_size * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_recv_counts, recv_counts.data_ptr<int32_t>(),
-                                world_size * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Copy counts to host (MUST sync here to compute displacements)
+    auto h_send_counts_t = send_counts.cpu();
+    auto h_recv_counts_t = recv_counts.cpu();
+    // NOTE: The above .cpu() calls implicitly synchronize
+    
+    int* h_send_counts = h_send_counts_t.data_ptr<int32_t>();
+    int* h_recv_counts = h_recv_counts_t.data_ptr<int32_t>();
 
     // Compute displacements
     int total_recv = 0;
@@ -295,38 +288,7 @@ torch::Tensor moe_all_to_all(
         }
     }
 
-    // Step 3: Pack tokens by destination
-    auto packed_send = torch::empty({num_tokens, hidden_dim},
-        torch::TensorOptions().dtype(torch::kFloat16).device(tokens.device()));
-    
-    auto d_send_displs = torch::from_blob(h_send_displs, {world_size}, 
-        torch::TensorOptions().dtype(torch::kInt32)).to(tokens.device()).contiguous();
-    auto positions = torch::empty({num_tokens}, 
-        torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
-    auto atomic_counters = torch::zeros({world_size}, 
-        torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
-
-    // Guard: only launch kernels if there are tokens to process
-    if (num_tokens > 0) {
-        compute_write_positions_kernel<<<grid_size, block_size, 0, stream>>>(
-            expert_ids_int.data_ptr<int32_t>(),
-            d_send_displs.data_ptr<int32_t>(),
-            positions.data_ptr<int32_t>(),
-            atomic_counters.data_ptr<int32_t>(),
-            num_tokens,
-            world_size
-        );
-
-        pack_tokens_kernel<<<num_tokens, 256, 0, stream>>>(
-            reinterpret_cast<const half*>(tokens_half.data_ptr<at::Half>()),
-            positions.data_ptr<int32_t>(),
-            reinterpret_cast<half*>(packed_send.data_ptr<at::Half>()),
-            num_tokens,
-            hidden_dim
-        );
-    }
-
-    // Step 4: AlltoAllv
+    // Step 5: AlltoAllv - send sorted tokens directly (no pack kernel needed!)
     auto recv_tokens = torch::empty({total_recv, hidden_dim},
         torch::TensorOptions().dtype(torch::kFloat16).device(tokens.device()));
 
@@ -340,7 +302,7 @@ torch::Tensor moe_all_to_all(
     }
 
     all_to_allv(
-        packed_send.data_ptr<at::Half>(),
+        sorted_tokens.data_ptr<at::Half>(),
         scaled_send_counts,
         scaled_send_displs,
         recv_tokens.data_ptr<at::Half>(),
@@ -352,9 +314,6 @@ torch::Tensor moe_all_to_all(
         stream
     );
 
-    // Phase 2: No sync here! The caller is responsible for synchronization.
-    // For overlap, call this on a separate stream and use events to coordinate.
-    // For sync usage, call torch.cuda.synchronize() after this function.
     return recv_tokens;
 }
 
@@ -442,6 +401,7 @@ __global__ void pack_scales_kernel(
     output[write_pos] = input[token_idx];
 }
 
+// Optimized INT8 quantized AlltoAll with argsort
 torch::Tensor moe_all_to_all_quantized(
     torch::Tensor tokens,
     torch::Tensor expert_ids,
@@ -459,32 +419,24 @@ torch::Tensor moe_all_to_all_quantized(
     int hidden_dim = tokens.size(1);
     int world_size = ctx.getWorldSize();
 
-    // Use PyTorch's current stream to respect caller's stream context (for overlap)
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     ncclComm_t comm = static_cast<ncclComm_t>(ctx.getComm());
 
-    // Convert inputs
+    // Convert to FP16
     torch::Tensor tokens_half = tokens.to(torch::kFloat16).contiguous();
-    torch::Tensor expert_ids_int = expert_ids.to(torch::kInt32).contiguous();
 
-    // Step 1: Count tokens per destination GPU
-    auto send_counts = torch::zeros({world_size}, 
-        torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
+    // Step 1: Compute destination GPU for each token
+    auto dest_gpus = (expert_ids % world_size).to(torch::kInt64);
     
-    int block_size = 256;
-    int grid_size = (num_tokens + block_size - 1) / block_size;
+    // Step 2: Sort tokens by destination GPU using PyTorch argsort
+    auto sort_indices = torch::argsort(dest_gpus, /*stable=*/true);
+    auto sorted_tokens = tokens_half.index_select(0, sort_indices);
     
-    // Guard: only launch kernel if there are tokens to count
-    if (num_tokens > 0) {
-        count_tokens_per_gpu_kernel<<<grid_size, block_size, 0, stream>>>(
-            expert_ids_int.data_ptr<int32_t>(),
-            send_counts.data_ptr<int32_t>(),
-            num_tokens,
-            world_size
-        );
-    }
+    // Step 3: Count tokens per destination using bincount
+    auto send_counts = torch::bincount(dest_gpus, /*weights=*/{}, /*minlength=*/world_size)
+                        .to(torch::kInt32);
 
-    // Step 2: Exchange counts to know recv sizes
+    // Step 4: Exchange counts with other GPUs
     auto recv_counts = torch::zeros({world_size}, 
         torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
 
@@ -495,93 +447,45 @@ torch::Tensor moe_all_to_all_quantized(
         stream
     );
 
-    // Sync to get counts on host
-    int h_send_counts[64], h_recv_counts[64];
-    CUDA_CHECK(cudaMemcpyAsync(h_send_counts, send_counts.data_ptr<int32_t>(),
-                                world_size * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_recv_counts, recv_counts.data_ptr<int32_t>(),
-                                world_size * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Copy counts to host (implicit sync via .cpu())
+    auto h_send_counts_t = send_counts.cpu();
+    auto h_recv_counts_t = recv_counts.cpu();
+    
+    int* h_send_counts = h_send_counts_t.data_ptr<int32_t>();
+    int* h_recv_counts = h_recv_counts_t.data_ptr<int32_t>();
 
-    // Compute displacements and totals
+    // Compute displacements
     int h_send_displs[64] = {0}, h_recv_displs[64] = {0};
-    int total_send = 0, total_recv = 0;
+    int total_recv = 0;
     for (int i = 0; i < world_size; i++) {
-        h_send_displs[i] = total_send;
-        h_recv_displs[i] = total_recv;
-        total_send += h_send_counts[i];
+        h_send_displs[i] = (i == 0) ? 0 : h_send_displs[i-1] + h_send_counts[i-1];
+        h_recv_displs[i] = (i == 0) ? 0 : h_recv_displs[i-1] + h_recv_counts[i-1];
         total_recv += h_recv_counts[i];
     }
 
-    // Step 3: Quantize tokens to INT8
-    auto tokens_int8 = torch::empty({num_tokens, hidden_dim},
+    // Step 5: Quantize sorted tokens to INT8
+    auto sorted_int8 = torch::empty({num_tokens, hidden_dim},
         torch::TensorOptions().dtype(torch::kInt8).device(tokens.device()));
-    auto send_scales = torch::empty({num_tokens},
+    auto sorted_scales = torch::empty({num_tokens},
         torch::TensorOptions().dtype(torch::kFloat32).device(tokens.device()));
 
-    // Guard: only quantize if there are tokens
     if (num_tokens > 0) {
         quantize_fp16_to_int8(
-            reinterpret_cast<const half*>(tokens_half.data_ptr<at::Half>()),
-            tokens_int8.data_ptr<int8_t>(),
-            send_scales.data_ptr<float>(),
+            reinterpret_cast<const half*>(sorted_tokens.data_ptr<at::Half>()),
+            sorted_int8.data_ptr<int8_t>(),
+            sorted_scales.data_ptr<float>(),
             num_tokens,
             hidden_dim,
             stream
         );
     }
 
-    // Step 4: Compute write positions for packing
-    auto d_send_displs = torch::from_blob(h_send_displs, {world_size}, 
-        torch::TensorOptions().dtype(torch::kInt32)).to(tokens.device()).contiguous();
-    auto positions = torch::empty({num_tokens}, 
-        torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
-    auto atomic_counters = torch::zeros({world_size}, 
-        torch::TensorOptions().dtype(torch::kInt32).device(tokens.device()));
-
-    // Guard: only launch kernel if there are tokens to process
-    if (num_tokens > 0) {
-        compute_write_positions_kernel<<<grid_size, block_size, 0, stream>>>(
-            expert_ids_int.data_ptr<int32_t>(),
-            d_send_displs.data_ptr<int32_t>(),
-            positions.data_ptr<int32_t>(),
-            atomic_counters.data_ptr<int32_t>(),
-            num_tokens,
-            world_size
-        );
-    }
-
-    // Step 5: Pack INT8 tokens and scales
-    auto packed_int8 = torch::empty({num_tokens, hidden_dim},
-        torch::TensorOptions().dtype(torch::kInt8).device(tokens.device()));
-    auto packed_scales = torch::empty({num_tokens},
-        torch::TensorOptions().dtype(torch::kFloat32).device(tokens.device()));
-
-    if (num_tokens > 0) {
-        pack_int8_tokens_kernel<<<num_tokens, 256, 0, stream>>>(
-            tokens_int8.data_ptr<int8_t>(),
-            positions.data_ptr<int32_t>(),
-            packed_int8.data_ptr<int8_t>(),
-            num_tokens,
-            hidden_dim
-        );
-        
-        int scale_grid = (num_tokens + 255) / 256;
-        pack_scales_kernel<<<scale_grid, 256, 0, stream>>>(
-            send_scales.data_ptr<float>(),
-            positions.data_ptr<int32_t>(),
-            packed_scales.data_ptr<float>(),
-            num_tokens
-        );
-    }
-
-    // Step 6: AlltoAllv for INT8 data AND scales in SINGLE group (avoid deadlock!)
+    // Step 6: AlltoAllv - send sorted INT8 tokens and scales (no pack kernel!)
     auto recv_int8 = torch::empty({total_recv, hidden_dim},
         torch::TensorOptions().dtype(torch::kInt8).device(tokens.device()));
     auto recv_scales = torch::empty({total_recv},
         torch::TensorOptions().dtype(torch::kFloat32).device(tokens.device()));
 
-    // Scale counts by hidden_dim for INT8 AlltoAllv
     int scaled_send_counts[64], scaled_recv_counts[64];
     int scaled_send_displs[64], scaled_recv_displs[64];
     for (int i = 0; i < world_size; i++) {
@@ -597,7 +501,7 @@ torch::Tensor moe_all_to_all_quantized(
         // INT8 tokens
         if (scaled_send_counts[i] > 0) {
             NCCL_CHECK(ncclSend(
-                packed_int8.data_ptr<int8_t>() + scaled_send_displs[i],
+                sorted_int8.data_ptr<int8_t>() + scaled_send_displs[i],
                 scaled_send_counts[i],
                 ncclInt8,
                 i, comm, stream
@@ -614,7 +518,7 @@ torch::Tensor moe_all_to_all_quantized(
         // Scales
         if (h_send_counts[i] > 0) {
             NCCL_CHECK(ncclSend(
-                packed_scales.data_ptr<float>() + h_send_displs[i],
+                sorted_scales.data_ptr<float>() + h_send_displs[i],
                 h_send_counts[i],
                 ncclFloat32,
                 i, comm, stream
@@ -631,11 +535,10 @@ torch::Tensor moe_all_to_all_quantized(
     }
     NCCL_CHECK(ncclGroupEnd());
 
-    // Step 8: Dequantize INT8 back to FP16
+    // Step 7: Dequantize INT8 back to FP16
     auto recv_tokens = torch::empty({total_recv, hidden_dim},
         torch::TensorOptions().dtype(torch::kFloat16).device(tokens.device()));
 
-    // Guard: only dequantize if there are received tokens
     if (total_recv > 0) {
         dequantize_int8_to_fp16(
             recv_int8.data_ptr<int8_t>(),
@@ -647,7 +550,6 @@ torch::Tensor moe_all_to_all_quantized(
         );
     }
 
-    // No sync - caller is responsible (for overlap)
     return recv_tokens;
 }
 

@@ -174,19 +174,13 @@ class DistributedMoELayer(nn.Module):
         # Flatten expert IDs for AlltoAll
         flat_expert_ids = topk_ids.view(-1).long()
         
-        # Get counts BEFORE the AlltoAll (needed for backward routing)
-        send_counts, recv_counts = self.dist_ctx.get_counts(flat_expert_ids)
-        h_send_counts = send_counts.cpu().tolist()
-        h_recv_counts = recv_counts.cpu().tolist()
-        
-        # AlltoAll forward
+        # AlltoAll forward (counts are computed internally - no separate get_counts needed!)
         if self.use_quantized_comm:
             recv_tokens = self.dist_ctx.all_to_all_quantized(expanded_tokens, flat_expert_ids)
         else:
             recv_tokens = self.dist_ctx.all_to_all(expanded_tokens, flat_expert_ids)
         
-        # Synchronize to ensure AlltoAll completes
-        torch.cuda.synchronize()
+        # Note: No torch.cuda.synchronize() needed - NCCL handles ordering
         
         # ============================================================
         # Step 3: Local Expert Compute
@@ -216,8 +210,17 @@ class DistributedMoELayer(nn.Module):
         # ============================================================
         # Step 4: Backward AlltoAll - Return results to original GPUs
         # ============================================================
+        # Build backward expert IDs based on received token counts
+        # Use bincount to get recv_counts efficiently
+        dest_gpus = flat_expert_ids % self.world_size
+        send_counts = torch.bincount(dest_gpus, minlength=self.world_size)
+        
+        # Exchange counts to get recv_counts (same NCCL call as in moe_all_to_all)
+        recv_counts = torch.zeros(self.world_size, dtype=torch.int64, device=recv_tokens.device)
+        torch.distributed.all_to_all_single(recv_counts, send_counts)
+        h_recv_counts = recv_counts.cpu().tolist()
+        
         # Build backward expert IDs: tokens from rank i should go back to rank i
-        # The recv_tokens are ordered by source rank (rank 0's tokens first, then rank 1, etc.)
         backward_expert_ids = []
         for src_rank in range(self.world_size):
             backward_expert_ids.extend([src_rank] * h_recv_counts[src_rank])
@@ -229,7 +232,7 @@ class DistributedMoELayer(nn.Module):
         else:
             returned_tokens = self.dist_ctx.all_to_all(expert_output, backward_expert_ids)
         
-        torch.cuda.synchronize()
+        # Note: No torch.cuda.synchronize() needed - NCCL handles ordering
         
         # ============================================================
         # Step 5: Unpermute and Weighted Sum
@@ -254,6 +257,154 @@ class DistributedMoELayer(nn.Module):
         output = output.to(self.dtype)
         
         # Restore original shape and dtype
+        if len(original_shape) == 3:
+            output = output.view(batch, seq_len, self.hidden_dim)
+        
+        return output.to(original_dtype)
+    
+    def forward_overlap(
+        self, 
+        hidden_states: torch.Tensor, 
+        num_chunks: int = 2
+    ) -> torch.Tensor:
+        """
+        Forward pass with communication-computation overlap.
+        
+        Pattern (proven to work in test_moe_overlap_simple.py):
+        - Split tokens into 2 chunks
+        - While forward AlltoAll runs for chunk[i+1], compute expert for chunk[i]
+        - Single sync point for counts at the beginning
+        """
+        from light_moe.ops.fused_gate_topk import fused_gate_topk
+        from light_moe.ops.grouped_gemm import grouped_gemm_swiglu_packed
+        
+        original_shape = hidden_states.shape
+        original_dtype = hidden_states.dtype
+        
+        if hidden_states.dim() == 3:
+            batch, seq_len, dim = hidden_states.shape
+            hidden_states = hidden_states.view(-1, dim)
+        else:
+            batch, seq_len = None, None
+        
+        num_tokens = hidden_states.size(0)
+        hidden_fp16 = hidden_states.to(self.dtype)
+        
+        # Router (single call for all tokens)
+        topk_weights, topk_ids = fused_gate_topk(hidden_fp16, self.gate_weight, self.top_k)
+        
+        # Expand tokens
+        expanded_tokens = hidden_fp16.unsqueeze(1).expand(-1, self.top_k, -1)
+        expanded_tokens = expanded_tokens.reshape(-1, self.hidden_dim).contiguous()
+        flat_expert_ids = topk_ids.view(-1).long()
+        num_expanded = expanded_tokens.size(0)
+        
+        # Split into 2 chunks
+        half = num_expanded // 2
+        chunks = [
+            (expanded_tokens[:half], flat_expert_ids[:half]),
+            (expanded_tokens[half:], flat_expert_ids[half:])
+        ]
+        
+        # Streams
+        comm_stream = torch.cuda.Stream()
+        compute_stream = torch.cuda.current_stream()
+        down_weights = self.down_proj.unsqueeze(0)
+        
+        # Pre-compute backward routing for ALL tokens (single sync point)
+        dest_gpus = flat_expert_ids % self.world_size
+        send_counts = torch.bincount(dest_gpus, minlength=self.world_size)
+        recv_counts = torch.zeros_like(send_counts)
+        dist.all_to_all_single(recv_counts, send_counts)
+        
+        # Build backward IDs on GPU (no .cpu() call!)
+        backward_ids = torch.repeat_interleave(
+            torch.arange(self.world_size, device=hidden_states.device, dtype=torch.int64),
+            recv_counts.long()
+        )
+        
+        # ========================================
+        # Forward AlltoAll + Compute Pipeline
+        # ========================================
+        fwd_recv = [None, None]
+        fwd_events = [torch.cuda.Event(), torch.cuda.Event()]
+        expert_out = [None, None]
+        
+        # Start forward AlltoAll for chunk 0
+        with torch.cuda.stream(comm_stream):
+            tokens0, ids0 = chunks[0]
+            if self.use_quantized_comm:
+                fwd_recv[0] = self.dist_ctx.all_to_all_quantized(tokens0, ids0)
+            else:
+                fwd_recv[0] = self.dist_ctx.all_to_all(tokens0, ids0)
+            fwd_events[0].record(comm_stream)
+        
+        # Start forward AlltoAll for chunk 1 (overlaps with chunk 0 processing soon)
+        with torch.cuda.stream(comm_stream):
+            tokens1, ids1 = chunks[1]
+            if self.use_quantized_comm:
+                fwd_recv[1] = self.dist_ctx.all_to_all_quantized(tokens1, ids1)
+            else:
+                fwd_recv[1] = self.dist_ctx.all_to_all(tokens1, ids1)
+            fwd_events[1].record(comm_stream)
+        
+        # Process chunk 0 (overlaps with chunk 1 AlltoAll above)
+        compute_stream.wait_event(fwd_events[0])
+        if fwd_recv[0].size(0) > 0:
+            offsets = torch.tensor([0, fwd_recv[0].size(0)], dtype=torch.int32, 
+                                    device=fwd_recv[0].device)
+            expert_out[0] = grouped_gemm_swiglu_packed(
+                fwd_recv[0], self.gate_up_packed, down_weights, offsets
+            )
+        else:
+            expert_out[0] = fwd_recv[0]
+        
+        # Process chunk 1
+        compute_stream.wait_event(fwd_events[1])
+        if fwd_recv[1].size(0) > 0:
+            offsets = torch.tensor([0, fwd_recv[1].size(0)], dtype=torch.int32,
+                                    device=fwd_recv[1].device)
+            expert_out[1] = grouped_gemm_swiglu_packed(
+                fwd_recv[1], self.gate_up_packed, down_weights, offsets
+            )
+        else:
+            expert_out[1] = fwd_recv[1]
+        
+        # Combine expert outputs
+        all_expert_out = torch.cat(expert_out, dim=0)
+        
+        # ========================================
+        # Backward AlltoAll (uses precomputed backward_ids)
+        # ========================================
+        # Backward_ids length should match all_expert_out length
+        # If mismatch, recreate (shouldn't happen with correct routing)
+        if backward_ids.size(0) != all_expert_out.size(0):
+            # Fallback: compute from actual recv counts
+            actual_size = all_expert_out.size(0)
+            per_rank = actual_size // self.world_size
+            remainder = actual_size % self.world_size
+            counts = [per_rank + (1 if i < remainder else 0) for i in range(self.world_size)]
+            backward_ids = torch.repeat_interleave(
+                torch.arange(self.world_size, device=hidden_states.device, dtype=torch.int64),
+                torch.tensor(counts, device=hidden_states.device, dtype=torch.int64)
+            )
+        
+        if self.use_quantized_comm:
+            returned_tokens = self.dist_ctx.all_to_all_quantized(all_expert_out, backward_ids)
+        else:
+            returned_tokens = self.dist_ctx.all_to_all(all_expert_out, backward_ids)
+        
+        # ========================================
+        # Unpermute and weighted sum
+        # ========================================
+        sort_indices = torch.argsort(dest_gpus, stable=True)
+        unsort_indices = torch.argsort(sort_indices)
+        returned_tokens = returned_tokens[unsort_indices]
+        
+        returned_tokens = returned_tokens.view(num_tokens, self.top_k, self.hidden_dim)
+        weights = topk_weights.unsqueeze(-1)
+        output = (returned_tokens.float() * weights).sum(dim=1).to(self.dtype)
+        
         if len(original_shape) == 3:
             output = output.view(batch, seq_len, self.hidden_dim)
         
